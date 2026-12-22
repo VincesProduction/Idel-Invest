@@ -1,6 +1,6 @@
 // Service worker : le jeu s'ouvre sans connexion. La page vient d'internet quand c'est possible
-// (mises à jour), sinon du cache ; les images et musiques viennent du cache dès la 2e fois.
-const CACHE = "trading-idle-2588114dd5";
+// (mises à jour), sinon du cache ; les images viennent du cache dès la 2e fois.
+const CACHE = "trading-idle-a3e45d980d";
 const FILES = ["./", "manifest.webmanifest", "icone-192.png"];
 
 self.addEventListener("install", (event) => {
