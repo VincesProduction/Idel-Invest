@@ -2801,6 +2801,50 @@ strong {
   }
 }
 
+/* 27/12/2026 : classement en ligne (30c_ui_classement.js) */
+.rank-head {
+  justify-content: space-between;
+}
+.rank-head > .btn {
+  flex: none;
+}
+.rank-mine {
+  flex: 1;
+  min-width: 0;
+  min-height: 2.8em;
+  display: flex;
+  align-items: center;
+  font-weight: 650;
+}
+.rank-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 7px 6px;
+  border-bottom: 1px solid var(--border);
+}
+.rank-row:last-child {
+  border-bottom: none;
+}
+.rank-place {
+  flex: none;
+  min-width: 2.2em;
+  color: var(--fg-muted);
+}
+.rank-name {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.rank-row strong {
+  flex: none;
+}
+.rank-row.me {
+  border-radius: 8px;
+  background: rgba(245, 185, 60, 0.14);
+  color: var(--gold);
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -5440,7 +5484,7 @@ const DailyMixin = (Base) =>
 // 0.0.13 : profil du joueur (classe mixin de GameState) : pseudo, statistiques « de toujours »
 // (niveau max, ascensions au total, temps de jeu jeu ouvert) et récap de mise à jour déjà vu.
 // Anciennes sauvegardes : pseudo vide, temps en jeu 0, niveau max = niveau actuel,
-// ascensions au total = ascensions actuelles, récap pas encore vu.
+// ascensions au total = ascensions actuelles, récap pas encore vu, pas inscrit au classement.
 
 /** Pseudo nettoyé : sans caractères invisibles, espaces simples, coupé à PSEUDO_MAX_LENGTH (comme en Python). */
 function clean_pseudo(text) {
@@ -5454,6 +5498,14 @@ function clean_pseudo(text) {
 /** Message si le pseudo est refusé, sinon null. */
 function pseudo_error(text) {
   return clean_pseudo(text) ? null : `Choisis un pseudo (1 à ${config.PSEUDO_MAX_LENGTH} caractères).`;
+}
+
+/** 27/12/2026 : inscription au classement en ligne { id, pseudo, score }, ou null (absente ou abîmée). */
+function profile_classement(value) {
+  if (!value || typeof value.id !== "string" || typeof value.pseudo !== "string") return null;
+  if (!/^[0-9a-f-]{36}$/i.test(value.id)) return null;
+  const score = typeof value.score === "number" && Number.isFinite(value.score) ? value.score : 0;
+  return { id: value.id, pseudo: value.pseudo, score };
 }
 
 /** « 12 h 05 min », « 7 min ». */
@@ -5474,6 +5526,7 @@ const ProfileMixin = (Base) =>
       this.stats_ingame_seconds = 0; // temps de jeu jeu ouvert (pas les absences)
       this.stats_max_level = 1;
       this.stats_ascensions_total = 0;
+      this.classement = null; // 27/12/2026 : classement en ligne
       this.update_seen_version = config.GAME_VERSION; // partie neuve : aucun récap à montrer
     }
 
@@ -5484,6 +5537,7 @@ const ProfileMixin = (Base) =>
         stats_max_level: this.stats_max_level,
         stats_ascensions_total: this.stats_ascensions_total,
         update_seen_version: this.update_seen_version,
+        classement: this.classement,
       };
     }
 
@@ -5496,6 +5550,7 @@ const ProfileMixin = (Base) =>
       this.stats_ingame_seconds = Math.max(0, num("stats_ingame_seconds", 0));
       this.stats_max_level = Math.max(1, Math.trunc(num("stats_max_level", 1)), this.level());
       this.stats_ascensions_total = Math.max(0, Math.trunc(num("stats_ascensions_total", 0)), Math.trunc(Number(this.ascensions)));
+      this.classement = profile_classement(data.classement);
       const seen = data.update_seen_version;
       this.update_seen_version = typeof seen === "string" ? seen : ""; // ancienne sauvegarde : pas vu
     }
@@ -19845,6 +19900,7 @@ function openProfileSheet() {
     "Profil",
     { icon: "profile", refresh: show },
     h("div.profile-head", icon("profile", { size: 34 }), name),
+    button({ text: "Classement en ligne", icon: "trophy", tone: "gold", className: "wide", onTap: openRankingSheet }),
     card(
       "Pseudo",
       {},
@@ -20135,6 +20191,248 @@ const tutorial = {
     return Boolean(this.bubble && !this.bubble.hidden);
   },
 };
+// ===== ui/classement.js
+// 27/12/2026 : classement en ligne (version web seulement), par l'API REST de Supabase, sans bibliothèque.
+// Le joueur s'inscrit en choisissant un pseudo (rien n'est envoyé avant). Ensuite son score part tout seul,
+// toutes les RANKING_SEND_SECONDS et à chaque Transmission ; hors ligne, on réessaie plus tard, sans message.
+// Score = argent gagné au total (stats_total_earned) : il ne baisse jamais, même après une Transmission.
+// Il est envoyé en log10 (1,5e400 $ -> 400,176091) : n'importe quel montant tient et se trie correctement.
+// RANKING_KEY est la clé publique (« publishable »), faite pour être visible. JAMAIS de clé secrète ici.
+// Rien n'est vérifié par le serveur : un joueur peut tricher (première version).
+const RANKING_URL = "https://lsgaostiwkuchdizsrfg.supabase.co/rest/v1/classement";
+const RANKING_KEY = "sb_publishable_BzKBMRly4VtPzoEbstHJTg_B8-QI9R6";
+const RANKING_SEND_SECONDS = 120; // temps entre deux envois du score
+const RANKING_TIMEOUT_MS = 10_000; // une requête plus longue est abandonnée
+const RANKING_TOP = 50; // joueurs affichés
+const RANKING_PSEUDO_MIN = 3;
+const RANKING_PSEUDO_MAX = 20;
+const RANKING_SCORE_LIMIT = 1e15; // au-delà (ligne trafiquée), affiché comme cette valeur
+
+/** Pseudo nettoyé : sans caractères invisibles, espaces simples. */
+function ranking_clean(text) {
+  return String(text ?? "")
+    .normalize("NFC")
+    .replace(/\s+/gu, " ")
+    .replace(/\p{C}/gu, "")
+    .trim();
+}
+
+/** Message si le pseudo est refusé, sinon null. */
+function ranking_pseudo_error(text) {
+  const pseudo = ranking_clean(text);
+  const { length } = [...pseudo];
+  if (length < RANKING_PSEUDO_MIN || length > RANKING_PSEUDO_MAX)
+    return `Choisis un pseudo de ${RANKING_PSEUDO_MIN} à ${RANKING_PSEUDO_MAX} caractères.`;
+  if (!/^[\p{L}\p{N} _.-]+$/u.test(pseudo)) return "Lettres, chiffres, espaces, points et tirets seulement.";
+  return null;
+}
+
+/** Score envoyé : log10 de l'argent gagné au total (0 sous 1 $), à 6 décimales. */
+function ranking_score(s) {
+  const total = s.stats_total_earned;
+  if (!gt(total, 1)) return 0;
+  const score = Number(log10(total));
+  return Number.isFinite(score) ? Math.floor(score * 1e6) / 1e6 : 0;
+}
+
+/** Score reçu -> montant écrit comme partout dans le jeu. */
+function ranking_amount(score) {
+  score = Math.min(RANKING_SCORE_LIMIT, Math.max(0, Number(score) || 0));
+  const e = Math.floor(score);
+  return format_money(norm(Big.make(10 ** (score - e), e)));
+}
+
+/** Requête REST ; renvoie { status, rows, total } ou lance une erreur (réseau, délai, refus). */
+async function ranking_request(method, params, body, prefer) {
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), RANKING_TIMEOUT_MS);
+  try {
+    const response = await fetch(`${RANKING_URL}?${new URLSearchParams(params)}`, {
+      method,
+      cache: "no-store",
+      signal: abort.signal,
+      headers: {
+        apikey: RANKING_KEY,
+        ...(body && { "Content-Type": "application/json" }),
+        ...(prefer && { Prefer: prefer }),
+      },
+      body: body && JSON.stringify(body),
+    });
+    if (response.status === 409) return { status: 409, rows: [], total: 0 }; // pseudo déjà pris
+    if (!response.ok) throw new Error(`classement : erreur ${response.status}`);
+    const rows = await response.json();
+    return { status: response.status, rows, total: Number(response.headers.get("content-range")?.split("/")[1]) || 0 };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const ranking = {
+  nextSend: 0,
+  sending: false,
+
+  /** Inscription ou changement de pseudo. Renvoie un message d'erreur, ou null si c'est fait. */
+  async join(s, text) {
+    const error = ranking_pseudo_error(text);
+    if (error) return error;
+    const pseudo = ranking_clean(text);
+    const mine = s.classement;
+    if (mine && mine.pseudo === pseudo) return null;
+    const full = "return=representation";
+    try {
+      let result = { status: 0, rows: [] };
+      if (mine) result = await ranking_request("PATCH", { id: `eq.${mine.id}` }, { pseudo }, full);
+      if (result.status !== 409 && !result.rows.length) {
+        const row = { pseudo, score: ranking_score(s), mis_a_jour: new Date().toISOString() };
+        result = await ranking_request("POST", {}, row, full);
+      }
+      if (result.status === 409) return "Ce pseudo est déjà pris, choisis-en un autre.";
+      const [row] = result.rows;
+      s.classement = { id: row.id, pseudo: row.pseudo, score: Number(row.score) || 0 };
+      return null;
+    } catch {
+      return "Classement injoignable. Vérifie ta connexion et réessaie.";
+    }
+  },
+
+  /** Envoie le score s'il est meilleur. Ne bloque pas le jeu et ne lance jamais d'erreur. */
+  async send(s) {
+    const mine = s?.classement;
+    if (!mine || this.sending || navigator.onLine === false) return;
+    const score = ranking_score(s);
+    if (score <= mine.score) return;
+    this.sending = true;
+    try {
+      // « score=lt. » : le serveur ne remplace que si le nouveau score est meilleur
+      const { rows } = await ranking_request(
+        "PATCH",
+        { id: `eq.${mine.id}`, score: `lt.${score}` },
+        { score, mis_a_jour: new Date().toISOString() },
+        "return=representation",
+      );
+      if (rows.length) mine.score = score;
+      else {
+        // déjà mieux en ligne (autre appareil), ou ligne supprimée : il faudra se réinscrire
+        const now = await ranking_request("GET", { select: "score", id: `eq.${mine.id}` });
+        if (now.rows.length) mine.score = Number(now.rows[0].score) || 0;
+        else if (s.classement === mine) s.classement = null;
+      }
+    } catch {
+      // hors ligne ou serveur en panne : prochain essai dans RANKING_SEND_SECONDS
+    } finally {
+      this.sending = false;
+    }
+  },
+
+  /** Appelé par la boucle du jeu. */
+  tick(s) {
+    const now = performance.now();
+    if (now < this.nextSend) return;
+    this.nextSend = now + RANKING_SEND_SECONDS * 1000;
+    this.send(s);
+  },
+
+  /** { rows, rank, me } : meilleurs joueurs, et ma place même hors du tableau. */
+  async load(s) {
+    const { rows } = await ranking_request("GET", {
+      select: "id,pseudo,score",
+      score: "gt.0",
+      order: "score.desc,mis_a_jour.asc",
+      limit: RANKING_TOP,
+    });
+    const id = s.classement?.id;
+    if (!id) return { rows, rank: null, me: null };
+    const i = rows.findIndex((row) => row.id === id);
+    if (i >= 0) return { rows, rank: i + 1, me: rows[i] };
+    const [me] = (await ranking_request("GET", { select: "id,pseudo,score", id: `eq.${id}` })).rows;
+    if (!me || !(me.score > 0)) return { rows, rank: null, me: null };
+    const better = await ranking_request("GET", { select: "id", score: `gt.${me.score}`, limit: 1 }, null, "count=exact");
+    return { rows, rank: better.total + 1, me };
+  },
+};
+
+function ranking_row(row, rank, isMe) {
+  return h(
+    isMe ? "div.rank-row.me" : "div.rank-row",
+    h("span.rank-place", String(rank)),
+    h("span.rank-name", [...ranking_clean(row.pseudo)].slice(0, RANKING_PSEUDO_MAX).join("")),
+    h("strong", ranking_amount(row.score)),
+  );
+}
+
+/** Fenêtre « Classement » : pseudo du joueur et meilleurs joueurs (ouverte depuis le Profil). */
+function openRankingSheet() {
+  const { s } = app;
+  if (!s) return;
+  const hint = `${RANKING_PSEUDO_MIN} à ${RANKING_PSEUDO_MAX} caractères, visible par tous les joueurs.`;
+  const message = h("span.small.pseudo-message", hint);
+  const say = (text, error = false) => {
+    message.classList.toggle("error", error);
+    setText(message, text);
+  };
+  const input = h("input.text-input", {
+    type: "text",
+    autocomplete: "off",
+    maxLength: RANKING_PSEUDO_MAX,
+    placeholder: "Ton pseudo",
+    ariaLabel: "Pseudo du classement",
+    value: s.classement?.pseudo ?? s.pseudo ?? "",
+    oninput: () => say(hint),
+  });
+  const joinText = () => (s.classement ? "Changer" : "Participer");
+  const joinButton = button({ text: joinText(), tone: "primary", className: "small", onTap: () => join() });
+  const place = h("p.rank-mine");
+  const list = h("div.rank-list");
+  const reloadButton = button({ text: "Actualiser", className: "small", onTap: () => reload() });
+
+  async function join() {
+    if (joinButton.el.disabled) return;
+    joinButton.set({ enabled: false });
+    say("Envoi…");
+    const error = await ranking.join(s, input.value);
+    joinButton.set({ enabled: true, text: joinText() });
+    if (error) {
+      say(error, true);
+      audio.play("loss");
+      return;
+    }
+    input.value = s.classement.pseudo;
+    say("C'est fait ! Ton score s'envoie tout seul pendant que tu joues.");
+    if (app.s === s) app.save();
+    reload();
+  }
+
+  async function reload() {
+    if (reloadButton.el.disabled) return;
+    reloadButton.set({ enabled: false });
+    setText(place, "Chargement…");
+    try {
+      await ranking.send(s);
+      const { rows, rank, me } = await ranking.load(s);
+      joinButton.set({ text: joinText() });
+      list.replaceChildren(...rows.map((row, i) => ranking_row(row, i + 1, row.id === me?.id)));
+      if (me && rank > rows.length) list.append(ranking_row(me, rank, true));
+      if (me) setText(place, `Ta place : ${rank === 1 ? "1er" : `${rank}e`}`);
+      else if (s.classement) setText(place, "Ton score apparaîtra dès tes premiers gains.");
+      else setText(place, rows.length ? "Choisis un pseudo pour participer." : "Personne pour l'instant : sois le premier !");
+    } catch {
+      setText(place, "Classement injoignable. Le jeu continue normalement ; réessaie plus tard.");
+    }
+    reloadButton.set({ enabled: true });
+  }
+
+  input.addEventListener("keydown", (e) => e.key === "Enter" && join());
+  const sheet = openSheet(
+    "Classement",
+    { full: true, icon: "trophy" },
+    card("Ton pseudo", {}, h("div.line.pseudo-line", input, joinButton), message),
+    card("Meilleurs joueurs", { icon: "trophy" }, h("div.line.rank-head", place, reloadButton), list),
+    h("p.small.center", "Score : argent gagné au total depuis le début de la partie, Transmissions comprises."),
+  );
+  reload();
+  return sheet;
+}
+
 // ===== ui/app.js
 // Application : chargement, boucle de jeu, onglets, passage Carrière / Portfolio, sauvegarde automatique.
 // 0.0.13 : images de remplacement des pièces et objets d'Héritage (heritage_art.load_image du jeu PC) :
@@ -20455,6 +20753,7 @@ const app = {
     transition(() => {
       this.startCareer();
       this.save();
+      ranking.send(this.s); // classement en ligne
       this.openHeritage();
     }, "Transmission");
   },
@@ -20465,6 +20764,7 @@ const app = {
     transition(() => {
       this.startCareer();
       this.save();
+      ranking.send(this.s); // classement en ligne
       celebrate(
         `Bienvenue à ${ex.city} !`,
         `${ex.name} : ${ex.description ?? ""}${$.t(points) ? `\nTransmission : +${format_count(points)} points d'Héritage.` : ""}`,
@@ -20567,6 +20867,7 @@ const app = {
       const preferences = this.s;
       saves.deleteSlot(saves.activeSlot());
       this.load(preferences);
+      this.s.classement = preferences.classement; // même joueur au classement (son meilleur score reste)
     }, "Nouvelle partie");
   },
 
@@ -20710,6 +21011,7 @@ const app = {
     }
     this.refresh();
     tutorial.update();
+    ranking.tick(this.s); // classement en ligne
     if (now >= this.nextSave) {
       this.save();
       this.nextSave = now + (this.portfolio ? C.AUTOSAVE_MS : config.AUTOSAVE_INTERVAL_MS);
