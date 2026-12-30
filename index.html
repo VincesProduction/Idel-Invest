@@ -7089,8 +7089,8 @@ function pseudo_error(text) {
 function profile_classement(value) {
   if (!value || typeof value.id !== "string" || typeof value.pseudo !== "string") return null;
   if (!/^[0-9a-f-]{36}$/i.test(value.id)) return null;
-  const { id, pseudo, base } = value;
-  return typeof base === "string" ? { id, pseudo, base } : { id, pseudo };
+  const { id, pseudo, base, jeton } = value;
+  return { id, pseudo, ...(typeof base === "string" && { base }), ...(/^[0-9a-f]{64}$/.test(jeton) && { jeton }) };
 }
 
 /** « 12 h 05 min », « 7 min ». */
@@ -24148,12 +24148,15 @@ window.addEventListener("resize", () => tutorial.place());
 // Chaque valeur en ligne ne peut que monter (la meilleure des deux est gardée).
 // L'argent est envoyé en log10 (1,5e400 $ -> 400,176091) : n'importe quel montant tient et se trie bien.
 // RANKING_KEY est la clé publique (« publishable »), faite pour être visible. JAMAIS de clé secrète ici.
-// Rien n'est vérifié par le serveur : un joueur peut tricher (première version).
+// 30/12/2026 : la table ne s'écrit plus directement. Tout passe par la fonction Supabase classement_envoyer, qui
+// vérifie le jeton secret du joueur (s.classement.jeton, créé ici, gardé dans sa sauvegarde), plafonne les valeurs
+// et ne les baisse jamais. Un joueur peut encore gonfler son propre score, plus celui d'un autre.
 // 27/12/2026 : classement « Pays possédés au total » (colonne pays_total, ajoutée à la main dans Supabase).
 // Tant que la colonne n'existe pas, le serveur la refuse : elle est retirée des envois (les autres
 // classements continuent) et son onglet dit qu'il n'est pas encore ouvert.
 // 30/12/2026 : pareil pour les cubes de la Fonderie : cubes (total, classement) et cubes_<id> (fiche d'un joueur).
 const RANKING_URL = "https://lsgaostiwkuchdizsrfg.supabase.co/rest/v1/classement";
+const RANKING_SEND_URL = RANKING_URL.replace("classement", "rpc/classement_envoyer");
 const RANKING_KEY = "sb_publishable_BzKBMRly4VtPzoEbstHJTg_B8-QI9R6";
 const RANKING_SEND_SECONDS = 120; // temps entre deux envois du score
 const RANKING_TIMEOUT_MS = 10_000; // une requête plus longue est abandonnée
@@ -24269,11 +24272,11 @@ function ranking_values(s) {
 }
 
 /** Requête REST ; renvoie { status, rows, total } ou lance une erreur (réseau, délai, refus). */
-async function ranking_request(method, params, body, prefer) {
+async function ranking_request(method, params, body, prefer, url = RANKING_URL) {
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(), RANKING_TIMEOUT_MS);
   try {
-    const response = await fetch(`${RANKING_URL}?${new URLSearchParams(params)}`, {
+    const response = await fetch(`${url}?${new URLSearchParams(params)}`, {
       method,
       cache: "no-store",
       signal: abort.signal,
@@ -24287,6 +24290,7 @@ async function ranking_request(method, params, body, prefer) {
     if (response.status === 409) return { status: 409, rows: [], total: 0 }; // pseudo déjà pris
     if (!response.ok) {
       const error = new Error(`classement : erreur ${response.status}`);
+      error.status = response.status;
       // colonne absente de la table : « Could not find the 'pays_total' column » / « column ... does not exist »
       const text = await response.text().catch(() => "");
       // le nom entier seulement : « cubes » n'est pas « cubes_saphir »
@@ -24301,28 +24305,32 @@ async function ranking_request(method, params, body, prefer) {
   }
 }
 
+/** n octets au hasard, en hexadécimal. */
+const ranking_hex = (n) => [...crypto.getRandomValues(new Uint8Array(n))].map((b) => b.toString(16).padStart(2, "0")).join("");
+
+/** Jetons gardés aussi dans ce navigateur, { id: jeton } : une ancienne sauvegarde rechargée retrouve le sien. */
+const RANKING_TOKENS = "trading-idle.jetons";
+function ranking_tokens() {
+  try { return JSON.parse(localStorage.getItem(RANKING_TOKENS)) ?? {}; } catch { return {}; }
+}
+
+/** Inscription du joueur avec son jeton ; `neuve` : nouvelle ligne même s'il en a une. base "" = pas encore inscrit en ligne. */
+function ranking_identity(s, neuve = false) {
+  const mine = neuve ? null : s.classement;
+  if (mine?.jeton) return mine;
+  const id = mine?.id ?? ranking_hex(16).replace(/^(.{8})(.{4}).(.{3}).(.{3})(.{12})$/, "$1-$2-4$3-a$4-$5");
+  const tokens = ranking_tokens();
+  const jeton = /^[0-9a-f]{64}$/.test(tokens[id]) ? tokens[id] : ranking_hex(32);
+  s.classement = mine ? { ...mine, jeton } : { id, pseudo: s.pseudo, base: "", jeton };
+  try { localStorage.setItem(RANKING_TOKENS, JSON.stringify({ ...tokens, [id]: jeton })); } catch { /* stockage plein */ }
+  if (app.s === s) app.save(); // avant l'envoi : une réponse perdue ne fait pas perdre la ligne
+  return s.classement;
+}
+
 const ranking = {
   nextSend: 0,
   running: null, // envoi en cours (promesse)
   missing: new Set(), // colonnes absentes de la table en ligne (vu pendant cette visite)
-
-  /** Valeurs sans les colonnes absentes. */
-  known(values) {
-    return Object.fromEntries(Object.entries(values).filter(([key]) => !this.missing.has(key)));
-  },
-
-  /** Envoi (POST ou PATCH) ; une colonne refusée parce qu'absente est retirée, puis on réessaie. */
-  async write(method, params, body, prefer) {
-    for (;;) {
-      try {
-        return await ranking_request(method, params, this.known(body), prefer);
-      } catch (error) {
-        const fresh = (error.missing ?? []).filter((key) => !this.missing.has(key) && key in body);
-        if (!fresh.length) throw error;
-        fresh.forEach((key) => this.missing.add(key));
-      }
-    }
-  },
 
   /** Lecture de lignes ; une colonne absente est retirée puis on relit, sauf `needed` (celle du classement demandé). */
   async read(params, needed, prefer) {
@@ -24337,39 +24345,33 @@ const ranking = {
     }
   },
 
-  /** Essaie les noms possibles : request(nom) ; renvoie la ligne enregistrée. */
-  async named(pseudo, request) {
-    for (const name of ranking_names(pseudo)) {
-      const { status, rows } = await request(name);
-      if (status !== 409) return rows[0];
+  /** Envoie les valeurs avec le premier nom accepté ; renvoie la ligne enregistrée. */
+  async send({ id, jeton }, names, values) {
+    for (const name of names) {
+      const { status, rows } = await ranking_request("POST", {}, { p_id: id, p_jeton: jeton, p_pseudo: name, p_valeurs: values }, null, RANKING_SEND_URL);
+      if (status !== 409) return rows; // la fonction renvoie la ligne, pas une liste
     }
     throw new Error("classement : aucun nom libre");
   },
 
-  /** Inscrit le joueur s'il a un pseudo, suit ses changements de pseudo et envoie ce qui a progressé. */
+  /** Inscrit le joueur s'il a un pseudo, suit ses changements de pseudo et envoie ses valeurs (le serveur garde les meilleures). */
   async update(s) {
     const pseudo = s.pseudo;
     const values = ranking_values(s);
-    const full = "return=representation";
-    const now = new Date().toISOString();
-    const mine = s.classement;
-    let row = null;
-    if (mine) [row] = (await ranking_request("GET", { select: "*", id: `eq.${mine.id}` })).rows;
-    if (!row) {
-      row = await this.named(pseudo, (name) =>
-        this.write("POST", {}, { ...values, pseudo: name, mis_a_jour: now }, full),
-      );
-    } else {
-      const better = Object.entries(this.known(values)).filter(([key, value]) => value > (Number(row[key]) || 0));
-      const where = { id: `eq.${row.id}` };
-      if (better.length)
-        await this.write("PATCH", where, { ...Object.fromEntries(better), mis_a_jour: now }, full);
-      // base absente (première version du classement) : le nom choisi alors est gardé
-      if (mine.base !== undefined && mine.base !== pseudo)
-        row = (await this.named(pseudo, (name) => ranking_request("PATCH", where, { pseudo: name }, full))) ?? row;
+    let mine = ranking_identity(s);
+    // base absente (première version du classement) : le nom choisi alors est gardé
+    const kept = mine.base === undefined || mine.base === pseudo ? [mine.pseudo] : [];
+    let row;
+    try {
+      row = await this.send(mine, [...kept, ...ranking_names(pseudo)], values);
+    } catch (error) {
+      if (error.status !== 403) throw error;
+      mine = ranking_identity(s, true); // ligne protégée par un autre jeton : nouvelle inscription
+      row = await this.send(mine, ranking_names(pseudo), values);
     }
-    s.classement = { id: row.id, pseudo: row.pseudo, base: pseudo };
-    if (!mine || mine.id !== row.id || mine.pseudo !== row.pseudo) if (app.s === s) app.save();
+    const changed = mine.pseudo !== row.pseudo || mine.base !== pseudo;
+    s.classement = { id: row.id, pseudo: row.pseudo, base: pseudo, jeton: mine.jeton };
+    if (changed && app.s === s) app.save();
   },
 
   /** Lance update() en arrière-plan ; ne bloque pas le jeu, ne lance jamais d'erreur. Renvoie true si réussi. */
@@ -26728,7 +26730,7 @@ function openSettings() {
       const online = s.classement;
       setVisible(pseudoButton.el, !s.pseudo);
       setText(who, !s.pseudo ? "Choisis un pseudo pour entrer dans les classements."
-        : !online ? `Inscription de « ${s.pseudo} » dès que la connexion le permet.`
+        : !online || online.base === "" ? `Inscription de « ${s.pseudo} » dès que la connexion le permet.`
         : online.base === s.pseudo && online.pseudo !== s.pseudo ? `Ton nom ici : ${online.pseudo}. « ${s.pseudo} » est déjà pris ou ne convient pas : tu peux changer de pseudo dans le Profil.` : "");
       setVisible(who, Boolean(who.textContent));
     };
